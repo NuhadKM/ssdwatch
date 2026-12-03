@@ -1,0 +1,10 @@
+[Unit]
+Description=Per-program disk I/O logger
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/ssdwatch.py run
+StateDirectory=ssdwatch
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
