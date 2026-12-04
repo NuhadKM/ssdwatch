@@ -90,3 +90,10 @@ To also delete settings and history:
 
     sudo rm -rf /etc/ssdwatch.conf /var/lib/ssdwatch
     rm -f ~/.local/state/ssdwatch-alerts.json
+
+## License
+
+Copyright (C) 2026 Nuhad Kamal Mozumder ([NuhadKM](https://github.com/NuhadKM))
+
+ssdwatch is free software, licensed under the GNU General Public License,
+version 3 or later. See [LICENSE](LICENSE).
