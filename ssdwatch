@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Log and report per-program disk reads and writes."""
+import argparse, datetime, glob, os, signal, sqlite3, sys, threading, time
+
+DB = "/var/lib/ssdwatch/io.db"
+
+
+def sample():
+    """Return {(pid, start): (name, parent_key, read, written)}."""
+    stats = {}
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(d + "/stat", errors="replace") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        stats[int(d[6:])] = (int(fields[1]), fields[19])
+
+    def depth(pid):
+        n = 0
+        while pid in stats and n < len(stats):
+            pid, n = stats[pid][0], n + 1
+        return n
+
+    procs = {}
+    # Parents are read before children, so a child reaped mid-sample shows up
+    # in its parent's counters next round, not in both places at once.
+    for pid in sorted(stats, key=depth):
+        ppid, start = stats[pid]
+        try:
+            with open(f"/proc/{pid}/io") as f:
+                io = dict(line.split(": ") for line in f.read().splitlines())
+            with open(f"/proc/{pid}/comm", errors="replace") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        parent = (ppid, stats[ppid][1]) if ppid in stats else None
+        procs[(pid, start)] = (name, parent, int(io["read_bytes"]), int(io["write_bytes"]))
+    return procs
+
+
+def account(last, now, pending):
+    """Return ({key: [read, written]} since last sample, unabsorbed credit)."""
+    delta = {}
+    for k, (_, _, r, w) in now.items():
+        _, _, old_r, old_w = last.get(k, (None, None, 0, 0))
+        delta[k] = [max(r - old_r, 0), max(w - old_w, 0)]
+
+    # Linux adds a reaped child's totals to whoever reaped it. That is the
+    # parent, or if the parent died first, a "subreaper" higher up the tree.
+    dead = []
+    for k, (_, parent, r, w) in last.items():
+        if k not in now:
+            chain, seen = [], set()
+            while parent in last and parent not in seen:
+                seen.add(parent)
+                chain.append(parent)
+                parent = last[parent][1]
+            dead.append(([r, w], chain, True))
+
+    carry = []
+    for credit, chain, fresh in dead + [(c, ch, False) for c, ch in pending]:
+        # Take already-logged bytes off the nearest ancestor that received them.
+        for a in chain:
+            if a in delta:
+                for i in (0, 1):
+                    used = min(credit[i], delta[a][i])
+                    credit[i] -= used
+                    delta[a][i] -= used
+        if fresh and any(credit):
+            carry.append((credit, chain))  # reap may show up next round
+    return delta, carry
+
+
+def flush(db, totals):
+    db.executemany("INSERT INTO io VALUES(?,?,?,?) ON CONFLICT(day,name)"
+                   " DO UPDATE SET r=r+excluded.r, w=w+excluded.w",
+                   [(d, n, r, w) for (d, n), (r, w) in totals.items()])
+    db.commit()
+    totals.clear()
+
+
+def run(args):
+    stop = threading.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stop.set())
+    db = sqlite3.connect(args.db)
+    db.execute("CREATE TABLE IF NOT EXISTS io(day TEXT, name TEXT, r INT, w INT,"
+               " PRIMARY KEY(day, name))")
+    db.commit()
+    last, pending, totals = sample(), [], {}
+    flushed = time.monotonic()
+    while True:
+        stopping = stop.wait(args.interval / 1000)
+        now = sample()
+        delta, pending = account(last, now, pending)
+        day = datetime.date.today().isoformat()
+        for k, (r, w) in delta.items():
+            if r or w:
+                t = totals.setdefault((day, now[k][0]), [0, 0])
+                t[0] += r
+                t[1] += w
+        last = now
+        if stopping or time.monotonic() - flushed >= args.flush:
+            flush(db, totals)
+            flushed = time.monotonic()
+        if stopping:
+            break
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            break
+        n /= 1024
+    else:
+        unit = "TiB"
+    return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+
+
+def report(args):
+    if not os.path.exists(args.db):
+        sys.exit(f"No data at {args.db}. Is the ssdwatch service running?")
+    since = datetime.date.today() - datetime.timedelta(days=args.days - 1)
+    db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    rows = db.execute("SELECT name, SUM(r), SUM(w) FROM io WHERE day>=? GROUP BY name",
+                      (since.isoformat(),)).fetchall()
+    key = {"write": lambda x: -x[2], "read": lambda x: -x[1],
+           "total": lambda x: -(x[1] + x[2]), "name": lambda x: x[0].lower()}[args.sort]
+    rows.sort(key=key, reverse=args.reverse)
+    shown = rows[:args.top] if args.top else rows
+    total = ("TOTAL (all)", sum(x[1] for x in rows), sum(x[2] for x in rows))
+    width = max(len(x[0]) for x in shown + [total, ("program",)])
+    line = "-" * (width + 36)
+    print(f"Last {args.days} day(s), sorted by {args.sort}")
+    print(f"{'program':<{width}}{'written':>12}{'read':>12}{'total':>12}\n{line}")
+    for i, (name, r, w) in enumerate(shown + [total]):
+        if i == len(shown):
+            print(line)
+        print(f"{name:<{width}}{human(w):>12}{human(r):>12}{human(r + w):>12}")
+
+
+def at_least(minimum):
+    def parse(s):
+        n = int(s)
+        if n < minimum:
+            raise argparse.ArgumentTypeError(f"must be at least {minimum}")
+        return n
+    return parse
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ssdwatch", description=__doc__)
+    p.add_argument("--db", default=DB, help="database path (default: %(default)s)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="log disk I/O (used by the service)")
+    r.add_argument("-i", "--interval", type=at_least(100), default=10000,
+                   metavar="MS", help="sampling interval in ms (default: %(default)s)")
+    r.add_argument("-f", "--flush", type=at_least(0), default=60,
+                   metavar="SEC", help="seconds between database saves (default: %(default)s)")
+    r.set_defaults(func=run)
+    q = sub.add_parser("report", help="show totals per program")
+    q.add_argument("days", nargs="?", type=at_least(1), default=1)
+    q.add_argument("-s", "--sort", choices=["write", "read", "total", "name"], default="write")
+    q.add_argument("-n", "--top", type=at_least(0), default=20, help="rows to show, 0 = all")
+    q.add_argument("-r", "--reverse", action="store_true", help="reverse the order")
+    q.set_defaults(func=report)
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
