@@ -1,12 +1,71 @@
 #!/usr/bin/env python3
 """Log and report per-program disk reads and writes."""
-import argparse, datetime, glob, os, signal, sqlite3, sys, threading, time
+import argparse, configparser, datetime, fnmatch, glob, json, os, re, shutil
+import signal, sqlite3, subprocess, sys, threading, time
 
+VERSION = "0.2.0"
 DB = "/var/lib/ssdwatch/io.db"
+CONFIG = "/etc/ssdwatch.conf"
+UNITS = {"B": 1, "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4}
+
+
+def size(s):
+    """Parse 15GiB, 500M, 0 ... into bytes."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:I?B)?\s*", s.upper())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad size: {s!r} (try 15GiB or 500MiB)")
+    return int(float(m[1]) * UNITS[m[2] + "IB" if m[2] else "B"])
+
+
+def at_least(minimum):
+    def parse(s):
+        n = int(s)
+        if n < minimum:
+            raise argparse.ArgumentTypeError(f"must be at least {minimum}")
+        return n
+    return parse
+
+
+# key: (default, parser, help)
+SETTINGS = {
+    "interval": ("10000", at_least(100), "sampling interval in ms"),
+    "flush": ("60", at_least(0), "seconds between database saves"),
+    "keep_days": ("365", at_least(0), "days of history to keep, 0 = forever"),
+    "alert": ("0", size, "alert when a program exceeds this, e.g. 15GiB, 0 = off"),
+    "alert_days": ("1", at_least(1), "calendar days the alert adds up"),
+    "alert_on": ("write", str, "write, read or total"),
+    "exclude": ("", str, "comma-separated names never alerted, wildcards allowed"),
+}
+
+
+def load_config(path):
+    c = configparser.ConfigParser(interpolation=None)
+    c.read(path)
+    out = {}
+    for k, (default, parse, _) in SETTINGS.items():
+        raw = c.get("ssdwatch", k, fallback=default)
+        try:
+            out[k] = parse(raw)
+        except (ValueError, argparse.ArgumentTypeError) as e:
+            print(f"{path}: {k}: {e}; using {default}", file=sys.stderr)
+            out[k] = parse(default)
+    return out
+
+
+def unit_of(text):
+    """Turn /proc/<pid>/cgroup text into a readable systemd unit name."""
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            for part in reversed(line[3:].split("/")):
+                if part.endswith((".service", ".scope")):
+                    u = re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), part)
+                    u = re.sub(r"@[^.]*(?=\.)|-\d+(?=\.scope$)", "", u)
+                    return u
+    return "(kernel/other)"
 
 
 def sample():
-    """Return {(pid, start): (name, parent_key, read, written)}."""
+    """Return {(pid, start): (name, parent_key, read, written, unit)}."""
     stats = {}
     for d in glob.glob("/proc/[0-9]*"):
         try:
@@ -34,22 +93,27 @@ def sample():
                 name = f.read().strip()
         except OSError:
             continue
+        try:
+            with open(f"/proc/{pid}/cgroup") as f:
+                unit = unit_of(f.read())
+        except OSError:
+            unit = "(kernel/other)"
         parent = (ppid, stats[ppid][1]) if ppid in stats else None
-        procs[(pid, start)] = (name, parent, int(io["read_bytes"]), int(io["write_bytes"]))
+        procs[(pid, start)] = (name, parent, int(io["read_bytes"]), int(io["write_bytes"]), unit)
     return procs
 
 
 def account(last, now, pending):
     """Return ({key: [read, written]} since last sample, unabsorbed credit)."""
     delta = {}
-    for k, (_, _, r, w) in now.items():
-        _, _, old_r, old_w = last.get(k, (None, None, 0, 0))
+    for k, (_, _, r, w, *_) in now.items():
+        _, _, old_r, old_w = last.get(k, (None, None, 0, 0))[:4]
         delta[k] = [max(r - old_r, 0), max(w - old_w, 0)]
 
     # Linux adds a reaped child's totals to whoever reaped it. That is the
     # parent, or if the parent died first, a "subreaper" higher up the tree.
     dead = []
-    for k, (_, parent, r, w) in last.items():
+    for k, (_, parent, r, w, *_) in last.items():
         if k not in now:
             chain, seen = [], set()
             while parent in last and parent not in seen:
@@ -72,37 +136,78 @@ def account(last, now, pending):
     return delta, carry
 
 
-def flush(db, totals):
-    db.executemany("INSERT INTO io VALUES(?,?,?,?) ON CONFLICT(day,name)"
-                   " DO UPDATE SET r=r+excluded.r, w=w+excluded.w",
-                   [(d, n, r, w) for (d, n), (r, w) in totals.items()])
+def open_db(path):
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT, name TEXT, unit TEXT,"
+               " r INT, w INT, PRIMARY KEY(day, name, unit))")
+    db.execute("CREATE TABLE IF NOT EXISTS resets(at REAL)")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='io'").fetchone():
+        db.executescript("BEGIN; INSERT OR IGNORE INTO usage SELECT day, name,"
+                         " '(before 0.2)', r, w FROM io; DROP TABLE io; COMMIT;")
     db.commit()
+    return db
+
+
+def last_reset(db):
+    return db.execute("SELECT MAX(at) FROM resets").fetchone()[0]
+
+
+def flush(db, totals, seen_reset):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        current = last_reset(db)
+        if current == seen_reset:  # otherwise the buffer predates a reset
+            db.executemany(
+                "INSERT INTO usage VALUES(?,?,?,?,?) ON CONFLICT(day,name,unit)"
+                " DO UPDATE SET r=r+excluded.r, w=w+excluded.w",
+                [(*k, r, w) for k, (r, w) in totals.items()])
     totals.clear()
+    return current
+
+
+def prune(db, keep_days):
+    if keep_days:
+        oldest = datetime.date.today() - datetime.timedelta(days=keep_days - 1)
+        with db:
+            db.execute("DELETE FROM usage WHERE day<?", (oldest.isoformat(),))
 
 
 def run(args):
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
-    db = sqlite3.connect(args.db)
-    db.execute("CREATE TABLE IF NOT EXISTS io(day TEXT, name TEXT, r INT, w INT,"
-               " PRIMARY KEY(day, name))")
-    db.commit()
+    db = open_db(args.db)
+    seen_reset = last_reset(db)
     last, pending, totals = sample(), [], {}
-    flushed = time.monotonic()
+    flushed, pruned = time.monotonic(), None
     while True:
-        stopping = stop.wait(args.interval / 1000)
+        cfg = load_config(args.config)  # re-read, so changes apply live
+        for k in ("interval", "flush", "keep_days"):
+            if getattr(args, k) is not None:
+                cfg[k] = getattr(args, k)
+        today = datetime.date.today()
+        if pruned != (today, cfg["keep_days"]):
+            prune(db, cfg["keep_days"])
+            pruned = (today, cfg["keep_days"])
+        # Wait in short steps so a new, shorter interval takes effect quickly.
+        stopping = stop.wait(min(cfg["interval"] / 1000, 10))
+        began = time.monotonic()
+        while not stopping and cfg["interval"] > 10000:
+            left = cfg["interval"] / 1000 - 10 - (time.monotonic() - began)
+            if left <= 0 or load_config(args.config)["interval"] != cfg["interval"]:
+                break
+            stopping = stop.wait(min(left, 10))
         now = sample()
         delta, pending = account(last, now, pending)
         day = datetime.date.today().isoformat()
         for k, (r, w) in delta.items():
             if r or w:
-                t = totals.setdefault((day, now[k][0]), [0, 0])
+                t = totals.setdefault((day, now[k][0], now[k][4]), [0, 0])
                 t[0] += r
                 t[1] += w
         last = now
-        if stopping or time.monotonic() - flushed >= args.flush:
-            flush(db, totals)
+        if stopping or time.monotonic() - flushed >= cfg["flush"]:
+            seen_reset = flush(db, totals, seen_reset)
             flushed = time.monotonic()
         if stopping:
             break
@@ -118,53 +223,162 @@ def human(n):
     return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
 
 
+def query(path, days, group="name"):
+    """Return [(label, read, written)] for the last `days` calendar days."""
+    if not os.path.exists(path):
+        sys.exit(f"No data at {path}. Is the ssdwatch service running?")
+    since = datetime.date.today() - datetime.timedelta(days=days - 1)
+    col = {"name": "name", "unit": "unit"}[group]
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return db.execute(f"SELECT {col}, SUM(r), SUM(w) FROM usage WHERE day>=?"
+                          f" GROUP BY {col}", (since.isoformat(),)).fetchall()
+    except sqlite3.OperationalError as e:
+        sys.exit(f"Cannot read data ({e}). Restart the ssdwatch service.")
+    finally:
+        db.close()
+
+
 def report(args):
-    if not os.path.exists(args.db):
-        sys.exit(f"No data at {args.db}. Is the ssdwatch service running?")
-    since = datetime.date.today() - datetime.timedelta(days=args.days - 1)
-    db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    rows = db.execute("SELECT name, SUM(r), SUM(w) FROM io WHERE day>=? GROUP BY name",
-                      (since.isoformat(),)).fetchall()
+    rows = query(args.db, args.days, args.group)
     key = {"write": lambda x: -x[2], "read": lambda x: -x[1],
            "total": lambda x: -(x[1] + x[2]), "name": lambda x: x[0].lower()}[args.sort]
     rows.sort(key=key, reverse=args.reverse)
     shown = rows[:args.top] if args.top else rows
     total = ("TOTAL (all)", sum(x[1] for x in rows), sum(x[2] for x in rows))
-    width = max(len(x[0]) for x in shown + [total, ("program",)])
+    since = datetime.date.today() - datetime.timedelta(days=args.days - 1)
+    if args.json:
+        def obj(x):
+            return {args.group: x[0], "read_bytes": x[1], "written_bytes": x[2]}
+        t = obj(total)
+        del t[args.group]
+        print(json.dumps({"since": since.isoformat(), "days": args.days,
+                          "rows": [obj(x) for x in shown], "total": t}, indent=2))
+        return
+    head = "program" if args.group == "name" else "unit"
+    width = max(len(x[0]) for x in shown + [total, (head,)])
     line = "-" * (width + 36)
-    print(f"Last {args.days} day(s), sorted by {args.sort}")
-    print(f"{'program':<{width}}{'written':>12}{'read':>12}{'total':>12}\n{line}")
+    print(f"Since {since} 00:00, sorted by {args.sort}")
+    print(f"{head:<{width}}{'written':>12}{'read':>12}{'total':>12}\n{line}")
     for i, (name, r, w) in enumerate(shown + [total]):
         if i == len(shown):
             print(line)
         print(f"{name:<{width}}{human(w):>12}{human(r):>12}{human(r + w):>12}")
 
 
-def at_least(minimum):
-    def parse(s):
-        n = int(s)
-        if n < minimum:
-            raise argparse.ArgumentTypeError(f"must be at least {minimum}")
-        return n
-    return parse
+def over_limit(rows, cfg):
+    skip = [x.strip() for x in cfg["exclude"].split(",") if x.strip()]
+    for name, r, w in rows:
+        used = {"write": w, "read": r, "total": r + w}.get(cfg["alert_on"], w)
+        if cfg["alert"] and used > cfg["alert"] and \
+                not any(fnmatch.fnmatchcase(name, p) for p in skip):
+            yield name, used
+
+
+def notify(args):
+    """Runs as your desktop user, since root cannot reach your notifications."""
+    if not shutil.which("notify-send"):
+        sys.exit("notify-send not found (install libnotify)")
+    state = os.path.join(os.environ.get("XDG_STATE_HOME")
+                         or os.path.expanduser("~/.local/state"), "ssdwatch-alerts.json")
+    while True:
+        cfg = load_config(args.config)
+        today = datetime.date.today().isoformat()
+        try:
+            with open(state) as f:
+                done = json.load(f)
+        except (OSError, ValueError):
+            done = {}
+        sent = done.get(today, [])
+        if cfg["alert"] and os.path.exists(args.db):
+            for name, used in over_limit(query(args.db, cfg["alert_days"]), cfg):
+                if name in sent:
+                    continue
+                msg = (f"{name}: {human(used)} {cfg['alert_on']} in "
+                       f"{cfg['alert_days']} day(s), limit {human(cfg['alert'])}")
+                if subprocess.run(["notify-send", "-u", "critical", "ssdwatch", msg]).returncode == 0:
+                    sent.append(name)
+            os.makedirs(os.path.dirname(state), exist_ok=True)
+            with open(state, "w") as f:
+                json.dump({today: sent}, f)
+        if args.once:
+            break
+        time.sleep(60)
+
+
+def config(args):
+    c = configparser.ConfigParser(interpolation=None)
+    c.read(args.config)
+    if not c.has_section("ssdwatch"):
+        c.add_section("ssdwatch")
+    changes = {k: getattr(args, k) for k in SETTINGS if getattr(args, k) is not None}
+    for k, v in changes.items():
+        c.set("ssdwatch", k, v)
+    if changes:
+        try:
+            with open(args.config, "w") as f:
+                c.write(f)
+            os.chmod(args.config, 0o644)
+        except PermissionError:
+            sys.exit(f"Cannot write {args.config}; use sudo.")
+    for k, (default, _, text) in SETTINGS.items():
+        print(f"{k:<11}= {c.get('ssdwatch', k, fallback=default):<12} # {text}")
+
+
+def reset(args):
+    if not os.path.exists(args.db):
+        sys.exit(f"No data at {args.db}.")
+    if not args.yes and input("Delete ALL history? [y/N] ").strip().lower() != "y":
+        sys.exit("Cancelled.")
+    try:
+        db = open_db(args.db)
+        with db:
+            db.execute("DELETE FROM usage")
+            db.execute("DELETE FROM resets")
+            db.execute("INSERT INTO resets VALUES(?)", (time.time(),))
+        db.execute("VACUUM")
+    except sqlite3.OperationalError as e:
+        sys.exit(f"Reset failed ({e}). Use sudo.")
+    print("History deleted.")
 
 
 def main():
     p = argparse.ArgumentParser(prog="ssdwatch", description=__doc__)
+    p.add_argument("--version", action="version", version=VERSION)
     p.add_argument("--db", default=DB, help="database path (default: %(default)s)")
+    p.add_argument("--config", default=CONFIG, help="config path (default: %(default)s)")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    def checked(parse):
+        def f(s):
+            parse(s)  # validate, but store what the user typed
+            return s
+        return f
+
     r = sub.add_parser("run", help="log disk I/O (used by the service)")
-    r.add_argument("-i", "--interval", type=at_least(100), default=10000,
-                   metavar="MS", help="sampling interval in ms (default: %(default)s)")
-    r.add_argument("-f", "--flush", type=at_least(0), default=60,
-                   metavar="SEC", help="seconds between database saves (default: %(default)s)")
+    r.add_argument("-i", "--interval", type=at_least(100), metavar="MS")
+    r.add_argument("-f", "--flush", type=at_least(0), metavar="SEC")
+    r.add_argument("-k", "--keep-days", type=at_least(0), metavar="DAYS")
     r.set_defaults(func=run)
-    q = sub.add_parser("report", help="show totals per program")
+    q = sub.add_parser("report", help="show totals")
     q.add_argument("days", nargs="?", type=at_least(1), default=1)
     q.add_argument("-s", "--sort", choices=["write", "read", "total", "name"], default="write")
+    q.add_argument("-g", "--group", choices=["name", "unit"], default="name")
     q.add_argument("-n", "--top", type=at_least(0), default=20, help="rows to show, 0 = all")
-    q.add_argument("-r", "--reverse", action="store_true", help="reverse the order")
+    q.add_argument("-r", "--reverse", action="store_true")
+    q.add_argument("--json", action="store_true")
     q.set_defaults(func=report)
+    c = sub.add_parser("config", help="show or change settings")
+    for k, (_, parse, text) in SETTINGS.items():
+        extra = {"choices": ["write", "read", "total"]} if k == "alert_on" else {"type": checked(parse)}
+        c.add_argument("--" + k.replace("_", "-"), help=text, **extra)
+    c.set_defaults(func=config)
+    n = sub.add_parser("notify", help="send desktop alerts (run as your user)")
+    n.add_argument("--once", action="store_true")
+    n.set_defaults(func=notify)
+    x = sub.add_parser("reset", help="delete all history")
+    x.add_argument("-y", "--yes", action="store_true")
+    x.set_defaults(func=reset)
     args = p.parse_args()
     args.func(args)
 

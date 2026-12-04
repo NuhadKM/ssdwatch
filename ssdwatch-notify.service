@@ -1,0 +1,9 @@
+[Unit]
+Description=ssdwatch desktop alerts
+
+[Service]
+ExecStart=/usr/local/bin/ssdwatch notify
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

@@ -2,8 +2,9 @@
 Description=Per-program disk I/O logger
 
 [Service]
-ExecStart=/usr/local/bin/ssdwatch run --interval 10000 --flush 60
+ExecStart=/usr/local/bin/ssdwatch run
 StateDirectory=ssdwatch
+UMask=0022
 Nice=10
 
 [Install]
