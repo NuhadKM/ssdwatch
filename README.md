@@ -8,19 +8,13 @@ Logs per-program disk reads and writes on Linux and reports daily totals.
     sudo systemctl enable --now ssdwatch
 
 ## Usage
-Reporting:
-    `ssdwatch report                   # today, sorted by writes
-    ssdwatch report 7 -s read         # 7 days, sorted by reads
-    ssdwatch report -s total -n 0     # all programs
-    ssdwatch report -s name -r        # reverse name order
-    ssdwatch report -g unit              # group by systemd unit
-    ssdwatch report 7 --json`
-Configuration:
-    `sudo ssdwatch config --flush 120 --keep-days 180     # 0 = keep forever
-    sudo ssdwatch config --alert 15GiB --exclude 'pacman,kworker*'
-    ssdwatch config                      # show settings`
-Database reset:
-    `sudo ssdwatch reset                  # asks before deleting all history`
+ssdwatch                                    # today's report
+ssdwatch status
+ssdwatch history librewolf 14               # per day, default 7 days
+ssdwatch report --since 2026-12-01 --until 2026-12-04
+sudo ssdwatch config --interval 5s --flush 500ms
+sudo ssdwatch config --exclude-add pacman
+sudo ssdwatch config --exclude-remove pacman
 ## Limitations
 - I/O of short-lived processes may be credited to a parent process.
 - Too low of an interval is not ideal unless debugging. 
